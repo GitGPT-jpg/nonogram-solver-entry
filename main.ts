@@ -10,6 +10,11 @@
 //      forward-backward marginals per line), with decimation: the most
 //      confident cells are fixed in batches, with a checkpoint stack that
 //      halves a contradicting batch and flips a contradicting single cell.
+//      Speed measures (all deterministic, work-counted, no clock): lines
+//      whose inputs moved < 1e-3 keep their previous messages, the empty
+//      probability is 1 minus the filled one, and a thrashing puzzle
+//      aborts after 20 backtracks so one hard instance cannot eat the
+//      set's budget.
 //   3. Exact depth-first search (propagation + probing) as a fallback for
 //      the smaller puzzles.
 //
@@ -483,10 +488,11 @@ function lineMarginals(clue, q, out, S) {
   let cover = 0;
   for (let i = 0; i < L; i++) {
     cover += fc[i];
+    // Filled and empty weights partition the placements, so the empty
+    // probability is exactly 1 minus the filled one (up to float error):
+    // no second O(k*L) pass over the DP tables is needed.
     const pf = cover;
-    let pe = 0;
-    for (let j = 0; j <= k; j++) pe += fwd[j * W + i] * bwd[j * W + i + 1];
-    pe *= w0[i] * invZ;
+    const pe = 1 - pf;
     const qi = w1[i];
     const num = pf * (1 - qi);
     const den = num + pe * qi;
@@ -528,10 +534,10 @@ function solveBP(puzzle, opts = {}) {
   const maxSweeps = opts.maxSweeps || 40;
   const maxRounds = opts.maxRounds || 120;
   const batchCap = opts.batchCap || 60;
-  const damping = opts.damping !== undefined ? opts.damping : 0.5;
+  const damping = opts.damping !== undefined ? opts.damping : 0.65;
   const confThreshold = opts.confThreshold !== undefined ? opts.confThreshold : 0.49;
   const workBudget = opts.workBudget || 500000;
-  const abortBacktracks = opts.abortBacktracks !== undefined ? opts.abortBacktracks : 40;
+  const abortBacktracks = opts.abortBacktracks !== undefined ? opts.abortBacktracks : 20;
   const grid = new Int8Array(N);
   const rowMsg = new Float64Array(N).fill(0.5);
   const colMsg = new Float64Array(N).fill(0.5);
@@ -576,9 +582,24 @@ function solveBP(puzzle, opts = {}) {
   const stack = [];
   const repairCount = {};
 
+  // Per-line staleness: a line's marginals are recomputed only when its
+  // inputs moved since its last computation. rowStale[y] is the largest
+  // |change| of any column message feeding row y (and vice versa); a line
+  // whose inputs moved less than 1e-3 keeps its previous messages. This
+  // is still deterministic (fixed order, fixed threshold) and cuts the
+  // late sweeps of a round, where most lines have settled, to a fraction
+  // of their full cost.
+  const rowStale = new Float64Array(H);
+  const colStale = new Float64Array(W);
+  const rowDone = new Uint8Array(H);
+  const colDone = new Uint8Array(W);
   const runBP = () => {
     let maxDelta = 0;
     let sweeps = 0;
+    rowStale.fill(0);
+    colStale.fill(0);
+    rowDone.fill(0);
+    colDone.fill(0);
     for (let s = 0; s < maxSweeps; s++) {
       sweeps++;
       totalSweeps++;
@@ -591,14 +612,18 @@ function solveBP(puzzle, opts = {}) {
           if (grid[base + x] === UNKNOWN) allFixed = false;
         }
         if (allFixed) continue;
+        if (rowDone[y] && rowStale[y] < 1e-3) continue;
         lineMarginals(rows[y], qLine, outLine, S);
         work.n += 1;
+        rowDone[y] = 1;
+        rowStale[y] = 0;
         for (let x = 0; x < W; x++) {
           const i = base + x;
           if (grid[i] !== UNKNOWN) continue;
           const nv = (1 - damping) * rowMsg[i] + damping * outLine[x];
           const d = Math.abs(nv - rowMsg[i]);
           if (d > maxDelta) maxDelta = d;
+          if (d > colStale[x]) colStale[x] = d;
           rowMsg[i] = nv;
         }
       }
@@ -609,14 +634,18 @@ function solveBP(puzzle, opts = {}) {
           if (grid[y * W + x] === UNKNOWN) allFixed = false;
         }
         if (allFixed) continue;
+        if (colDone[x] && colStale[x] < 1e-3) continue;
         lineMarginals(cols[x], qLine, outLine, S);
         work.n += 1;
+        colDone[x] = 1;
+        colStale[x] = 0;
         for (let y = 0; y < H; y++) {
           const i = y * W + x;
           if (grid[i] !== UNKNOWN) continue;
           const nv = (1 - damping) * colMsg[i] + damping * outLine[y];
           const d = Math.abs(nv - colMsg[i]);
           if (d > maxDelta) maxDelta = d;
+          if (d > rowStale[y]) rowStale[y] = d;
           colMsg[i] = nv;
         }
       }
@@ -626,7 +655,7 @@ function solveBP(puzzle, opts = {}) {
         const b = colMsg[i];
         belief[i] = (a * b) / (a * b + (1 - a) * (1 - b));
       }
-      if (maxDelta < 1e-3) break;
+      if (maxDelta < 3e-3) break;
       if (work.n - startWork > workBudget) break;
     }
     return { sweeps, maxDelta };
